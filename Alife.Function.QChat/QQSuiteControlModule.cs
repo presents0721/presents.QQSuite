@@ -35,7 +35,7 @@ public sealed record QQSuiteFeature(
 /// </summary>
 [Module("QQ 全能套件",
     """
-    一站式 QQ 功能集合：消息收发、单向发送、群聊管家、群文件、QQ 工具箱、QQ 增强、QQ 空间、分享卡片、视频解析、Pixiv 图片、JM 漫画、表情包、跨群转发与群聊日报。
+    一站式 QQ 功能集合：消息收发、单向发送、群聊管家、群文件、QQ 工具箱、QQ 增强、QQ 空间、分享卡片、视频解析、Pixiv 图片、JM 漫画、表情包、跨群转发、群聊日报与温柔纸条。
     统一复用 QQ聊天 的一条 OneBot 连接，适配 NapCat / SnowLuma / LLOneBot 等 OneBot v11 协议端。
     在面板里逐项开关功能，每个功能的详细设置也可以在面板里展开。
     """,
@@ -107,7 +107,11 @@ public class QQSuiteControlModule(
         new(typeof(QQSuite.ChatSender.QChatSenderModule), "QQ单向发送", "单向",
             "等价旧版 QQ单向发送：复用 QQ聊天 的连接，只把文本、文件、图片单向发到指定 QQ，不监听任何外部事件。",
             ["复用现有连接", "文本/文件/图片", "CQ 码支持", "表情库匹配"],
-            "#c41d7f", 3)
+            "#c41d7f", 3),
+        new(typeof(AinaLife.Notes.NotesModule), "温柔纸条", "纸条",
+            "留一张温柔的小纸条，随时查看、删除或清空；还能隔一会儿自己写一张，渲染成手写便条，可选择发到指定 QQ。",
+            ["留/看/删/清空", "AI 自主生成", "手写便条图片", "按角色隔离保存"],
+            "#e8798a", 4)
     ];
 
     public string LastMessage { get; private set; } = "";

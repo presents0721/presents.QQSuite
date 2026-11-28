@@ -235,10 +235,9 @@ public class QChatService(
     }
 
     /// <summary>
-    /// 把一条正文串行送进对话：先 Observe 辅助信息（本轮 ChatAsync 开头装载成 Tool），
-    /// 再直接 ChatBot.ChatAsync(breakLast:false) 装载 User 正文触发 Nexus.Memory 归档。
-    /// 不走 interactor（会加 [源(...)] 被 Memory 丢弃），不走 Poke（会被当系统推送丢弃/串台）。
-    /// 桌面对话占用时不入队，避免 QQ 元数据被桌面轮 flush 串台。
+    /// 把一条正文串行送进对话：辅助信息走官方 Interactor.Poke（官方框架没有 Observe），
+    /// 正文直接 ChatBot.ChatAsync(breakLast:false) 装载成 User 消息。
+    /// 这是公开版：只使用官方自带的 Poke 通道；作者本机定制版另走 Observe，不在此源码中使用。
     /// </summary>
     void EnqueueChat(string userText, string observeText = "")
     {
@@ -251,7 +250,7 @@ public class QChatService(
         try
         {
             if (!string.IsNullOrEmpty(chat.ObserveText))
-                interactor.Observe(chat.ObserveText);
+                interactor.Poke(chat.ObserveText);
             await ChatBot.ChatAsync(chat.UserText, breakLast: false);
         }
         catch (OperationCanceledException) { }
