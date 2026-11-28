@@ -49,14 +49,14 @@ public static class OneBotSegment
         // 动图在这里换成一屏抽帧图，静态图不受影响
         string? sheet = await GifSheet.TryReplaceAsync(content, config);
         if (sheet != null) content = sheet;
-        content = await FilterRecordAsync(content, oneBotClient, config);
+        content = await FilterRecordAsync(content, oneBotClient, config, messageEvent.MessageId);
         return content;
     }
 
-    /// <summary>语音先尝试本地转文字，没开启或失败时退回原占位符逻辑。</summary>
-    static async Task<string> FilterRecordAsync(string text, OneBotClient client, QChatServiceConfig? config)
+    /// <summary>语音先尝试协议端转文字，再试本地识别，都失败时退回原占位符逻辑。</summary>
+    static async Task<string> FilterRecordAsync(string text, OneBotClient client, QChatServiceConfig? config, long messageId)
     {
-        string? transcribed = await VoiceToText.TryReplaceAsync(text, client, config);
+        string? transcribed = await VoiceToText.TryReplaceAsync(text, client, config, messageId: messageId);
         return FilterRecord(transcribed ?? text);
     }
     /// <summary>

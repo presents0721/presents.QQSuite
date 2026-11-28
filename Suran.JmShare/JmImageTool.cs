@@ -1,3 +1,4 @@
+#if !ANDROID
 using System;
 using System.Drawing;
 using System.Drawing.Drawing2D;
@@ -180,3 +181,4 @@ public static class JmImageTool
         return Convert.ToHexString(hash).ToLowerInvariant();
     }
 }
+#endif

@@ -62,6 +62,9 @@ public record OneBotSender
 
 public record OneBotMessageEvent : OneBotBasicMessageEvent
 {
+    /// <summary>协议端消息 ID：QQ 侧语音转文字（fetch_ptt_text）要用它定位语音。</summary>
+    [JsonPropertyName("message_id")]
+    public long MessageId { get; init; }
 
     [JsonPropertyName("group_name")]
     public string? GroupName { get; init; }

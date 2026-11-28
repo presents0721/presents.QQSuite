@@ -5,9 +5,11 @@ using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Text;
+using System.Text.Json;
 using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
+using Alife.Function.Auditory;
 
 namespace QQSuite.Core;
 
@@ -23,6 +25,9 @@ public static class VoiceToText
     /// <summary>同一段语音会被历史回溯/重复推送反复遇到，按 file id 缓存，避免重复识别。</summary>
     static readonly ConcurrentDictionary<string, string> Cache = new(StringComparer.Ordinal);
 
+    /// <summary>框架本地识别器（SenseVoice）。由 QChatService 唤醒时注入；为空时走 whisper.cpp。</summary>
+    public static IAudioRecognizerProvider? Recognizer;
+
     const int CacheLimit = 200;
 
     /// <summary>单条语音字节上限，正常 60 秒语音也就几百 KB。</summary>
@@ -30,18 +35,74 @@ public static class VoiceToText
 
     static readonly Regex RecordPattern = new(@"\[CQ:record[^\]]*\]", RegexOptions.Compiled | RegexOptions.IgnoreCase);
 
+    /// <summary>协议端语音转文字结果，按消息 ID 缓存，避免历史回溯重复问。</summary>
+    static readonly ConcurrentDictionary<long, string> PttCache = new();
+
+    /// <summary>
+    /// 问协议端要 QQ 自带的语音转文字（fetch_ptt_text）。这是手机端唯一不依赖本机模型的通道。
+    /// 任何失败（不支持 / 识别不出 / 超时）都返回 null，由调用方走原有本地识别路径。
+    /// </summary>
+    static async Task<string?> TryQqPttTextAsync(long messageId, OneBotClient client, CancellationToken cancellationToken)
+    {
+        if (PttCache.TryGetValue(messageId, out string? cached)) return cached;
+        try
+        {
+            JsonElement raw = await client.CallActionRawAsync(
+                "fetch_ptt_text", new { message_id = messageId.ToString() }, 8);
+            if (raw.ValueKind != JsonValueKind.Object) return null;
+            if (raw.TryGetProperty("status", out JsonElement status) && status.GetString() == "failed") return null;
+            if (raw.TryGetProperty("retcode", out JsonElement retcode))
+            {
+                int code = retcode.ValueKind == JsonValueKind.Number && retcode.TryGetInt32(out int n) ? n : -1;
+                if (code != 0) return null;
+            }
+
+            JsonElement data = raw.TryGetProperty("data", out JsonElement d) ? d : raw;
+            string? text = null;
+            if (data.ValueKind == JsonValueKind.String) text = data.GetString();
+            else if (data.ValueKind == JsonValueKind.Object)
+            {
+                foreach (string key in new[] { "text", "content", "result", "answer" })
+                {
+                    if (data.TryGetProperty(key, out JsonElement v) && v.ValueKind == JsonValueKind.String)
+                    {
+                        text = v.GetString();
+                        if (string.IsNullOrWhiteSpace(text) == false) break;
+                    }
+                }
+            }
+            if (string.IsNullOrWhiteSpace(text)) return null;
+            if (PttCache.Count >= CacheLimit) PttCache.Clear();
+            PttCache[messageId] = text!;
+            return text;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
     /// <summary>
     /// 把文本里的 [CQ:record,...] 换成识别结果。
     /// 未开启 / 失败时返回 null，由调用方回退成占位符，不影响原流程。
     /// </summary>
-    public static async Task<string?> TryReplaceAsync(string text, OneBotClient client, QChatServiceConfig? config, CancellationToken cancellationToken = default)
+    public static async Task<string?> TryReplaceAsync(string text, OneBotClient client, QChatServiceConfig? config, CancellationToken cancellationToken = default, long messageId = 0)
     {
         if (config is not { VoiceToTextEnabled: true }) return null;
         if (text.IndexOf("CQ:record", StringComparison.OrdinalIgnoreCase) < 0) return null;
 
+        // 手机端没有 whisper/SenseVoice 时，先问协议端要不要 QQ 自带的语音转文字。
+        // 这条只需要 message_id，不需要下载音频、不需要本机模型；不支持就静默回退。
+        if (config.UseQqPttText && messageId > 0)
+        {
+            string? ptt = await TryQqPttTextAsync(messageId, client, cancellationToken);
+            if (string.IsNullOrWhiteSpace(ptt) == false)
+                return RecordPattern.Replace(text, "[语音: " + ptt.Trim() + "]");
+        }
+
         string cli = config.WhisperCliPath?.Trim() ?? "";
         string model = config.WhisperModelPath?.Trim() ?? "";
-        if (!File.Exists(cli) || !File.Exists(model)) return null;
+        if (Recognizer == null && (!File.Exists(cli) || !File.Exists(model))) return null;
 
         StringBuilder sb = new(text.Length + 64);
         int last = 0;
@@ -99,7 +160,17 @@ public static class VoiceToText
             await Gate.WaitAsync(cancellationToken);
             try
             {
-                string text = await RunWhisperAsync(cli, model, wavPath, config, cancellationToken);
+                // 优先 SenseVoice（框架本地识别器）；解析不了/没人声时回退 whisper
+                string text;
+                if (Recognizer != null)
+                {
+                    string? sv = await RunSenseVoiceAsync(wavPath, cancellationToken);
+                    text = sv ?? await RunWhisperAsync(cli, model, wavPath, config, cancellationToken);
+                }
+                else
+                {
+                    text = await RunWhisperAsync(cli, model, wavPath, config, cancellationToken);
+                }
                 if (text.Length > 0)
                 {
                     if (Cache.Count >= CacheLimit) Cache.Clear();
@@ -115,6 +186,141 @@ public static class VoiceToText
         finally
         {
             try { File.Delete(wavPath); } catch { }
+        }
+    }
+
+    /// <summary>SenseVoice 模板句幻觉（训练语料里大量视频结尾/直播口播）。整句命中才丢。</summary>
+    static readonly string[] Boilerplate =
+    [
+        "请不吝点赞", "点赞订阅", "订阅转发", "点亮小铃铛", "打赏", "字幕由", "字幕组",
+        "感谢观看", "谢谢观看", "谢谢收看", "谢谢大家观看",
+    ];
+
+    /// <summary>
+    /// SenseVoice 转写：读 WAV（PCM16，任意采样率线性重采样到 16k）→ 流式喂识别器（内置 VAD）。
+    /// 返回 null = 解析不了（调用方回退 whisper）；返回 "" = 明确没人声。
+    /// </summary>
+    static async Task<string?> RunSenseVoiceAsync(string wavPath, CancellationToken ct)
+    {
+        IAudioRecognizerProvider? provider = Recognizer;
+        if (provider == null) return null;
+
+        float[]? samples = await Task.Run(() => ReadWavPcm16k(wavPath), ct).ConfigureAwait(false);
+        if (samples == null) return null;
+        if (samples.Length < 1600) return "";
+
+        var sb = new StringBuilder();
+        try
+        {
+            using IAudioRecognizer rec = provider.CreateAudioRecognizer();
+            rec.Recognized += t =>
+            {
+                string line = (t ?? "").Trim();
+                if (line.Length == 0) return;
+                string lower = line.ToLowerInvariant();
+                foreach (string junk in Boilerplate)
+                {
+                    if (lower.Contains(junk, StringComparison.Ordinal) && line.Length <= 30) return;
+                }
+                sb.Append(line).Append('。');
+            };
+
+            // 30 秒超时：识别器空转不返回时按"不可用"处理（回退 whisper）
+            await Task.Run(() =>
+            {
+                const int step = 3200;   // 200ms
+                for (int i = 0; i < samples.Length; i += step)
+                {
+                    int n = Math.Min(step, samples.Length - i);
+                    rec.AcceptWaveform(samples[i..(i + n)], n);
+                    ct.ThrowIfCancellationRequested();
+                }
+
+                rec.Flush();
+            }, ct).WaitAsync(TimeSpan.FromSeconds(30), ct).ConfigureAwait(false);
+
+            // VAD 空输出但音频有能量（唱歌/强 BGM）→ 回退 whisper
+            float peak = 0f;
+            for (int i = 0; i < samples.Length; i += 16)
+            {
+                float a = Math.Abs(samples[i]);
+                if (a > peak) peak = a;
+            }
+            if (sb.Length == 0 && peak > 0.02f) return null;
+        }
+        catch
+        {
+            return null;
+        }
+
+        return sb.ToString().Trim();
+    }
+
+    /// <summary>极简 WAV 解析：PCM16 → float[]，多声道混合，非 16k 线性重采样。</summary>
+    static float[]? ReadWavPcm16k(string path)
+    {
+        try
+        {
+            byte[] d = File.ReadAllBytes(path);
+            if (d.Length < 44) return null;
+            if (d[0] != 'R' || d[1] != 'I' || d[2] != 'F' || d[3] != 'F') return null;
+            if (d[8] != 'W' || d[9] != 'A' || d[10] != 'V' || d[11] != 'E') return null;
+
+            int channels = 1, rate = 16000, bits = 16;
+            int dataOffset = -1, dataLen = 0;
+
+            int p = 12;
+            while (p + 8 <= d.Length)
+            {
+                string id = "" + (char)d[p] + (char)d[p + 1] + (char)d[p + 2] + (char)d[p + 3];
+                int size = BitConverter.ToInt32(d, p + 4);
+                int body = p + 8;
+                if (id == "fmt " && body + 16 <= d.Length)
+                {
+                    channels = BitConverter.ToInt16(d, body + 2);
+                    rate = BitConverter.ToInt32(d, body + 4);
+                    bits = BitConverter.ToInt16(d, body + 14);
+                }
+                else if (id == "data")
+                {
+                    dataOffset = body;
+                    dataLen = Math.Min(size, d.Length - body);
+                    break;
+                }
+                if (size < 0) return null;
+                p = body + size + (size % 2);
+            }
+
+            if (dataOffset < 0 || dataLen <= 0 || bits != 16 || channels < 1) return null;
+
+            int frames = dataLen / (2 * channels);
+            float[] mono = new float[frames];
+            for (int i = 0; i < frames; i++)
+            {
+                int sum = 0;
+                for (int c = 0; c < channels; c++)
+                    sum += BitConverter.ToInt16(d, dataOffset + (i * channels + c) * 2);
+                mono[i] = sum / (float)(channels * 32768);
+            }
+
+            if (rate == 16000) return mono;
+
+            double ratio = 16000.0 / rate;
+            int outLen = (int)(frames * ratio);
+            float[] res = new float[outLen];
+            for (int i = 0; i < outLen; i++)
+            {
+                double src = i / ratio;
+                int i0 = (int)src;
+                int i1 = Math.Min(frames - 1, i0 + 1);
+                double frac = src - i0;
+                res[i] = (float)(mono[Math.Min(i0, frames - 1)] * (1 - frac) + mono[i1] * frac);
+            }
+            return res;
+        }
+        catch
+        {
+            return null;
         }
     }
 

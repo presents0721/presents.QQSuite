@@ -1,6 +1,7 @@
 @namespace QQSuite.Core
 @using System
 @using System.Linq
+@using System.Threading
 @using System.Threading.Tasks
 @using Alife.Framework
 @using Alife.Client.Components.Shared.Modules
@@ -96,6 +97,7 @@
         .qqs-link { border: 0; background: transparent; padding: 0; font-size: 11px; color: var(--accent); cursor: pointer; font-weight: 600; white-space: nowrap; }
         .qqs-link:hover { text-decoration: underline; }
         .qqs-detail { border-top: 1px dashed #eceff5; padding-top: 12px; margin-top: 2px; display: flex; flex-direction: column; gap: 10px; }
+        .qqs-autosave { font-size: 11px; color: #389e0d; background: #f6ffed; border: 1px solid #d9f7be; border-radius: 8px; padding: 6px 10px; }
         .qqs-card-state { font-size: 11px; color: var(--qqs-sub); }
         .qqs-card.on .qqs-card-state { color: var(--accent); font-weight: 600; }
         .qqs-card .qqs-switch { background: #dfe3eb; }
@@ -197,9 +199,10 @@
                 {
                     <div class="qqs-detail">
                         <AutoFormUI Configuration="editingConfig" ConfigurationChanged="OnConfigEdited" />
+                        <div class="qqs-autosave">改动会自动保存到角色「@Character?.Name」，切走再回来不会丢</div>
                         <ConfigSaveUI ConfigurableModuleType="feature.ModuleType"
                                       Configuration="editingConfig"
-                                      OnConfigurationChanged="OnConfigEdited"
+                                      OnConfigurationChanged="OnConfigSaved"
                                       Character="Character" />
                     </div>
                 }
@@ -215,11 +218,11 @@
         <div class="qqs-form">
             <div class="qqs-field">
                 <label>WebSocket 地址</label>
-                <QQSuiteInput Value="Url" ValueChanged="value => Url = value" Placeholder="ws://127.0.0.1:3001" />
+                <QQSuiteInput Value="Url" ValueChanged="OnUrlChanged" Placeholder="ws://127.0.0.1:3001" />
             </div>
             <div class="qqs-field">
                 <label>Token（可选）</label>
-                <QQSuiteInput Value="Token" ValueChanged="value => Token = value" Placeholder="NapCat / SnowLuma 的 access token" />
+                <QQSuiteInput Value="Token" ValueChanged="OnTokenChanged" Placeholder="NapCat / SnowLuma 的 access token" />
             </div>
             <QQSuiteButton Disabled="Module.IsBusy" OnClick="ApplyConnection">保存并重连</QQSuiteButton>
         </div>
@@ -238,6 +241,7 @@
             <div class="qqs-hint">
                 适配 NapCat / SnowLuma / LLOneBot 等 OneBot v11 协议端；QQ 新版与旧版由协议端负责，插件侧功能保持一致。
                 入群审核、踢人、禁言等操作需要协议端账号具备对应权限。每个功能的详细设置，点卡片右下角「设置」即可展开。
+                地址与 Token 会自动保存；改完点「保存并重连」立即生效。
             </div>
         }
     </div>
@@ -249,6 +253,8 @@
     private QQSuiteControlModule? loadedModule;
     private Type? openSettings;
     private object? editingConfig;
+    private CancellationTokenSource? autoSaveCts;
+    private CancellationTokenSource? connectionSaveCts;
 
     protected override void OnParametersSet()
     {
@@ -277,6 +283,40 @@
     {
         await Module!.ApplyConnectionAsync(Url, Token);
         StateHasChanged();
+    }
+
+    private void OnUrlChanged(string value)
+    {
+        Url = value;
+        ScheduleConnectionSave();
+    }
+
+    private void OnTokenChanged(string value)
+    {
+        Token = value;
+        ScheduleConnectionSave();
+    }
+
+    /// <summary>地址/Token 边打边存（防抖 400ms），切走再回来不会丢；点「保存并重连」才立即生效。</summary>
+    private async void ScheduleConnectionSave()
+    {
+        connectionSaveCts?.Cancel();
+        CancellationTokenSource cts = new();
+        connectionSaveCts = cts;
+        try
+        {
+            await Task.Delay(400, cts.Token);
+            Module?.SaveConnectionConfig(Url, Token);
+            await InvokeAsync(StateHasChanged);
+        }
+        catch (OperationCanceledException)
+        {
+            // 又改了一次，等最新一轮再保存
+        }
+        catch (Exception)
+        {
+            // 面板已关闭或实例已销毁：失败原因模块内部已记录
+        }
     }
 
     private void ToggleShowCount()
@@ -319,9 +359,43 @@
     private void OnConfigEdited(object config)
     {
         editingConfig = config;
+        if (openSettings == null)
+        {
+            return;
+        }
+        Module?.ApplyFeatureConfiguration(openSettings, config);
+        ScheduleAutoSave(openSettings, config);
+    }
+
+    /// <summary>ConfigSaveUI 自带的「保存到全局 / 保存到角色」按钮已经写盘，这里只同步实例。</summary>
+    private void OnConfigSaved(object config)
+    {
+        editingConfig = config;
         if (openSettings != null)
         {
             Module?.ApplyFeatureConfiguration(openSettings, config);
+        }
+    }
+
+    /// <summary>每敲一个字就写盘太频繁，400ms 内的连续改动只落最后一次。</summary>
+    private async void ScheduleAutoSave(Type moduleType, object config)
+    {
+        autoSaveCts?.Cancel();
+        CancellationTokenSource cts = new();
+        autoSaveCts = cts;
+        try
+        {
+            await Task.Delay(400, cts.Token);
+            Module?.SaveFeatureConfiguration(moduleType, config);
+            await InvokeAsync(StateHasChanged);
+        }
+        catch (OperationCanceledException)
+        {
+            // 又改了一次，等最新一轮再保存
+        }
+        catch (Exception)
+        {
+            // 面板已关闭或实例已销毁：失败原因模块内部已记录
         }
     }
 }

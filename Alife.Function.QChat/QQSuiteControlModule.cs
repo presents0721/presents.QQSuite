@@ -44,7 +44,8 @@ public sealed record QQSuiteFeature(
 public class QQSuiteControlModule(
     ILogger<QQSuiteControlModule> logger,
     CharacterSystem characterSystem,
-    ConfigurationSystem configurationSystem
+    ConfigurationSystem configurationSystem,
+    ModuleSystem moduleSystem
 ) : ChatBehaviour, IConfigurable<QQSuiteConfig>
 {
     public QQSuiteConfig Configuration { get; set; } = null!;
@@ -132,8 +133,15 @@ public class QQSuiteControlModule(
         "Suran.DailyReport.GroupDailyReportModule"
     ];
 
+    /// <summary>角色配置里可能残留已卸载插件的模块 id，只有模块真实存在才算「仍在启用」。</summary>
     public IReadOnlyList<string> EnabledLegacyModuleIds =>
-        LegacyModuleIds.Where(id => Character.Modules.Contains(id)).ToList();
+        LegacyModuleIds.Where(id => Character.Modules.Contains(id) && ModuleExists(id)).ToList();
+
+    bool ModuleExists(string id)
+    {
+        try { return moduleSystem.GetModule(id) != null; }
+        catch { return false; }
+    }
 
     public bool HasLegacyModules => EnabledLegacyModuleIds.Count > 0;
 
@@ -217,10 +225,53 @@ public class QQSuiteControlModule(
         }
     }
 
+    /// <summary>把面板里改过的功能配置写进当前角色的配置文件（切走再回来不会丢）。</summary>
+    public bool SaveFeatureConfiguration(Type moduleType, object configuration)
+    {
+        try
+        {
+            configurationSystem.SetConfiguration(moduleType, configuration, Character.StorageKey);
+            LastMessage = $"{FeatureDisplayName(moduleType)} 的设置已保存到角色「{Character.Name}」";
+            LastMessageIsError = false;
+            return true;
+        }
+        catch (Exception ex)
+        {
+            LastMessage = $"保存 {FeatureDisplayName(moduleType)} 的设置失败：" + ex.Message;
+            LastMessageIsError = true;
+            logger.LogError(ex, "保存套件功能配置失败 {@Type}", moduleType.FullName);
+            return false;
+        }
+    }
+
+    string FeatureDisplayName(Type moduleType) =>
+        Features.FirstOrDefault(feature => feature.ModuleType == moduleType)?.Name
+        ?? TypeUtility.GetReadableName(moduleType);
+
     public QChatServiceConfig GetConnectionConfig()
     {
         object? config = configurationSystem.GetConfiguration(typeof(QChatService), Character.StorageKey);
         return config as QChatServiceConfig ?? new QChatServiceConfig();
+    }
+
+    /// <summary>只把地址与 Token 落盘，不动正在运行的连接（面板里边打字边保存用）。</summary>
+    public bool SaveConnectionConfig(string url, string token)
+    {
+        try
+        {
+            QChatServiceConfig config = GetConnectionConfig();
+            config.Url = string.IsNullOrWhiteSpace(url) ? "ws://127.0.0.1:3001" : url.Trim();
+            config.Token = (token ?? "").Trim();
+            configurationSystem.SetConfiguration(typeof(QChatService), config, Character.StorageKey);
+            return true;
+        }
+        catch (Exception ex)
+        {
+            LastMessage = "保存连接设置失败：" + ex.Message;
+            LastMessageIsError = true;
+            logger.LogError(ex, "保存套件连接设置失败");
+            return false;
+        }
     }
 
     public object? GetFeatureInstance(Type moduleType) =>
@@ -238,10 +289,11 @@ public class QQSuiteControlModule(
         IsBusy = true;
         try
         {
+            if (!SaveConnectionConfig(url, token))
+            {
+                return;
+            }
             QChatServiceConfig config = GetConnectionConfig();
-            config.Url = string.IsNullOrWhiteSpace(url) ? "ws://127.0.0.1:3001" : url.Trim();
-            config.Token = (token ?? "").Trim();
-            configurationSystem.SetConfiguration(typeof(QChatService), config, Character.StorageKey);
 
             QChatService? live = GetLiveChatService();
             if (live != null)
@@ -507,7 +559,11 @@ public class QQSuiteControlModule(
     {
         await CleanupStaleAsync();
         MigrateLegacySelection();
-        logger.LogInformation("QQ 全能套件总控已加载，已启用 {Count}/{Total} 项功能", EnabledCount, Features.Count);
+        logger.LogInformation("QQ 全能套件总控已加载，已启用 {Count}/{Total} 项功能（诊断：角色={Character} 实例=#{Instance} 容器=#{Container} Activity=#{Activity}）",
+            EnabledCount, Features.Count, Character.Name,
+            System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(this),
+            System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(ChatActivity.Container),
+            System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(ChatActivity));
         await ReconcileAsync();
     }
 

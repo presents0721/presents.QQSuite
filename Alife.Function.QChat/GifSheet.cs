@@ -41,7 +41,8 @@ public static class GifSheet
     /// </summary>
     public static async Task<string?> TryReplaceAsync(string text, QChatServiceConfig? config)
     {
-        if (config is not { GifSheetEnabled: true }) return null;
+        if (config == null) return null;
+        if (!config.GifSheetEnabled && !config.ImagePreviewEnabled) return null;
         if (text.IndexOf("[图片:", StringComparison.Ordinal) < 0) return null;
 
         int maxSamples = Math.Clamp(config.GifSheetSamples, 3, MaxSamples);
@@ -55,10 +56,18 @@ public static class GifSheet
             sb.Append(text, last, match.Index - last);
             last = match.Index + match.Length;
 
-            string note = await TryBuildAsync(match.Groups["v"].Value.Trim(), maxSamples, maxMb);
+            string url = match.Groups["v"].Value.Trim();
+            // 先试动图抽帧拼图（按文件头判定，不看 URL 形态——QQ 图床动图直链不含 gif 字样）。
+            string? note = config.GifSheetEnabled
+                ? await TryBuildAsync(url, maxSamples, maxMb)
+                : null;
+            // 动图拼图失败或关闭：静态图走本地下载 + 短路径，绝不让图床长 URL 进对话上下文。
+            note ??= await TrySaveStaticAsync(url, config.ImagePreviewEnabled, maxMb);
             if (note == null)
             {
-                sb.Append(match.Value); // 原样保留，静态图走原占位符
+                // 下载/解码都失败：降级为无 URL 的短占位符，长链接不进上下文。
+                sb.Append("[图片]");
+                replaced = true;
                 continue;
             }
             sb.Append(note);
@@ -69,14 +78,70 @@ public static class GifSheet
         return sb.ToString();
     }
 
+    /// <summary>
+    /// 静态图片：从 QQ 图床下载原图到本机临时目录，返回短路径提示交给多模态主模型 LoadImage 直接看。
+    /// 与 GIF 抽帧共用图床白名单和缓存目录；下载/解码失败返回 null。图床长链接绝不进对话上下文（省 token）。
+    /// </summary>
+    public static async Task<string?> TrySaveStaticAsync(string url, bool enabled, int maxMb)
+    {
+        if (!enabled) return null;
+        if (string.IsNullOrWhiteSpace(url)) return null;
+        if (Uri.TryCreate(url, UriKind.Absolute, out Uri? uri) == false) return null;
+        if (IsQqImageHost(uri) == false) return null;
+
+        byte[]? bytes;
+        try
+        {
+            using HttpResponseMessage response = await Http.GetAsync(uri);
+            if (response.IsSuccessStatusCode == false) return null;
+            if (response.Content.Headers.ContentLength > maxMb * 1024L * 1024L) return null;
+            bytes = await response.Content.ReadAsByteArrayAsync();
+        }
+        catch
+        {
+            return null;
+        }
+        return SaveStaticFromBytes(url, bytes, maxMb);
+    }
+
+    /// <summary>按文件头识别常见图片格式并落盘为短路径；拆出来便于离线测试。</summary>
+    public static string? SaveStaticFromBytes(string url, byte[] bytes, int maxMb)
+    {
+        if (bytes == null || bytes.Length < 64 || bytes.Length > maxMb * 1024L * 1024L) return null;
+        string ext = DetectImageExt(bytes);
+        if (ext.Length == 0) return null; // 不是已知图片格式，不伪造路径
+        try
+        {
+            Directory.CreateDirectory(CacheDir);
+            string path = Path.Combine(CacheDir, SanitizeFileName("img_" + Hash(url)) + ext);
+            if (File.Exists(path) == false) File.WriteAllBytes(path, bytes);
+            TrimCache();
+            return $"[图片: {path}]（要用 LoadImage 仔细看就 pathOrUrl 传该本地路径）";
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    /// <summary>按文件头识别常见图片格式，返回带点的扩展名；不认识返回空串。</summary>
+    static string DetectImageExt(byte[] b)
+    {
+        if (b.Length >= 3 && b[0] == 0xFF && b[1] == 0xD8 && b[2] == 0xFF) return ".jpg";
+        if (b.Length >= 8 && b[0] == 0x89 && b[1] == 'P' && b[2] == 'N' && b[3] == 'G') return ".png";
+        if (b.Length >= 6 && (b[0] == 'G' || b[0] == 'g') && b[1] == 'I' && b[2] == 'F') return ".gif";
+        if (b.Length >= 12 && b[0] == 'R' && b[1] == 'I' && b[2] == 'F' && b[3] == 'F' &&
+            b[8] == 'W' && b[9] == 'E' && b[10] == 'B' && b[11] == 'P') return ".webp";
+        return "";
+    }
+
     static async Task<string?> TryBuildAsync(string url, int maxSamples, int maxMb)
     {
         if (Uri.TryCreate(url, UriKind.Absolute, out Uri? uri) == false) return null;
         if (IsQqImageHost(uri) == false) return null;
 
-        // 先按链接形态排除明显不是动图的，省掉一次下载
-        string lower = url.ToLowerInvariant();
-        if (lower.Contains(".gif") == false && lower.Contains("gif") == false) return null;
+        // 不按 URL 形态判断：QQ 图床动图直链形如 download?appid=1407&fileid=...，并不含 gif 字样。
+        // 是不是真动图交给下面 MemeAnimation.Parse 按文件头判定（与 Present 版一致）。
 
         byte[] bytes;
         try

@@ -460,8 +460,14 @@ public class JmShareModule(
                                     chapterTag + "_" +
                                     (pageIndex + 1).ToString("D4", CultureInfo.InvariantCulture));
 
+#if ANDROID
+                                // 图片还原依赖 Windows WIC/GDI+，Android 上直接存原图（不完整还原，但能看图）
+                                string saved = targetBase + extension;
+                                await File.WriteAllBytesAsync(saved, data, DestroyCancellationToken);
+#else
                                 string saved = await JmImageTool.SaveRestoredAsync(data, targetBase, extension,
                                     current.Id, fileBase, scrambleId);
+#endif
                                 if (!saved.EndsWith(".jpg", StringComparison.OrdinalIgnoreCase))
                                 {
                                     Interlocked.Increment(ref unrestored);

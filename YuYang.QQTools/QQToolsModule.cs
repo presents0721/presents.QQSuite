@@ -401,8 +401,8 @@ public class QQToolsModule : ChatBehaviour, IConfigurable<QQToolsConfig>, IConfi
     }
 
     [XmlFunction(FunctionMode.OneShot)]
-    [Description("测试发送消息并获取返回的ID（用于验证send_msg返回值捕获），可指定私聊或群聊")]
-    public async Task<string> TestSendMessage(string message, string messageType = "group", long userId = 0)
+    [Description("测试发送消息并获取返回的ID（用于验证send_msg返回值捕获），可指定私聊或群聊。群聊时 groupId 必填，不再内置任何测试群号")]
+    public async Task<string> TestSendMessage(string message, string messageType = "group", long userId = 0, long groupId = 0)
     {
         try
         {
@@ -416,14 +416,18 @@ public class QQToolsModule : ChatBehaviour, IConfigurable<QQToolsConfig>, IConfi
                     message = message
                 };
             }
-            else
+            else if (groupId != 0)
             {
                 @params = new
                 {
                     message_type = "group",
-                    group_id = 427674145L,
+                    group_id = groupId,
                     message = message
                 };
+            }
+            else
+            {
+                return "群聊测试需要填 groupId（不再内置测试群号）喵";
             }
 
             var response = await CallActionAsync<JsonElement>("send_msg", @params);

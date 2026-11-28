@@ -477,15 +477,38 @@ public class QQEnhanceModule(
     private static string ReadPropString(JsonElement obj, string name) =>
         obj.TryGetProperty(name, out var e) && e.ValueKind == JsonValueKind.String ? e.GetString() ?? "" : "";
 
-    /// <summary>从事件根元素提取可读文本（raw_message 优先，否则遍历 message 段数组，富媒体给占位符）</summary>
+    /// <summary>从事件根元素提取可读文本（给 AI 展示用，富媒体一律短占位符、长 URL 不进上下文省 token）。
+    /// raw_message 优先，但它自带完整 [CQ:image,url=...] 长链接，必须先过一遍占位符替换；
+    /// 没有 raw_message 时遍历 message 段数组走同样的占位符语义。
+    /// 注意：只改展示用的 Raw，FullRaw 仍保留完整 CQ 码供合并转发原样重发富媒体。</summary>
     private static string ExtractRawText(JsonElement root)
     {
         string raw = ReadPropString(root, "raw_message");
-        if (!string.IsNullOrEmpty(raw)) return raw;
+        if (!string.IsNullOrEmpty(raw)) return ToDisplayText(raw);
         if (!root.TryGetProperty("message", out var me)) return "";
-        if (me.ValueKind == JsonValueKind.String) return me.GetString() ?? "";
+        if (me.ValueKind == JsonValueKind.String) return ToDisplayText(me.GetString() ?? "");
         if (me.ValueKind == JsonValueKind.Array) return SegmentArrayToText(me);
         return "";
+    }
+
+    /// <summary>把 CQ 码文本里的富媒体长链接换成短占位符；保留 @ 和 reply 的 ID（AI 操作要用）。
+    /// 与 OneBotSegment.FilterImage 的区别：这里图片只留 [图片]，不保留 URL——
+    /// 历史记录查询是给 AI 看"谁说了什么"，不是让它拿图床链接，长 URL 纯浪费 token。</summary>
+    static string ToDisplayText(string text)
+    {
+        if (string.IsNullOrEmpty(text)) return text;
+        text = Regex.Replace(text, @"\[CQ:image[^\]]*\]", "[图片]");
+        text = Regex.Replace(text, @"\[CQ:record[^\]]*\]", "[语音]");
+        text = Regex.Replace(text, @"\[CQ:video[^\]]*\]", "[视频]");
+        text = Regex.Replace(text, @"\[CQ:face[^\]]*\]", "[表情]");
+        text = Regex.Replace(text, @"\[CQ:forward[^\]]*\]", "[合并转发]");
+        text = Regex.Replace(text, @"\[CQ:json[^\]]*\]", "[卡片]");
+        text = Regex.Replace(text, @"\[CQ:file[^\]]*\]", "[文件]");
+        text = Regex.Replace(text, @"\[CQ:music[^\]]*\]", "[音乐]");
+        // @ 与 reply 保留 ID 供 AI 定位发言人/回话，但压掉昵称等冗余字段。
+        text = Regex.Replace(text, @"\[CQ:at,.*?qq=(?<id>-?\d+)[^\]]*\]", "@${id}");
+        text = Regex.Replace(text, @"\[CQ:reply,.*?id=(?<id>-?\d+)[^\]]*\]", "[引用:${id}]");
+        return text;
     }
 
     /// <summary>消息段数组 → 可读文本（图片/语音/表情等给占位符，与官方 OneBotSegment 语义对齐）</summary>
