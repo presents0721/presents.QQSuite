@@ -5,7 +5,7 @@
 //  2. 公开版只用官方 Interactor 自带的 Poke 通道（官方没有 Observe），与官方 QChat 的机械消息写法一致；
 //     作者本机定制版另走 Observe，不在这份公开源码里使用。
 //  3. 纸条正文经 QQChatContract.SanitizeUserBody() 中和保留标记，AI 之后引用纸条时不会污染记忆。
-//  4. 修掉首次启用就立刻生成一张、旧状态无下一轮时间等 bug。
+//  4. 修掉首次启用就立刻生成一张、AutoSendType=None 却照样发送、旧状态无下一轮时间等 bug。
 //  5. 状态键改为 QQSuite/Notes/state（兼容旧 Notes/state），安卓端没有 System.Drawing.Common，
 //     图片渲染按 ANDROID 符号裁掉并降级为文本便条，避免编译不过/运行时缺程序集。
 using System;
