@@ -102,7 +102,7 @@ public class QChatService(
     Interactor<QChatService> interactor,
     ISystemEventService? systemEventService = null,
     ISpeechModel? speechModel = null,
-    IAudioRecognizerProvider? audioRecognizer = null) :
+    IAuditoryModel? audioRecognizer = null) :
     ChatBehaviour,
     IConfigurable<QChatServiceConfig>
 {
