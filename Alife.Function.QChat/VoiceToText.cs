@@ -26,7 +26,7 @@ public static class VoiceToText
     static readonly ConcurrentDictionary<string, string> Cache = new(StringComparer.Ordinal);
 
     /// <summary>框架本地识别器（SenseVoice）。由 QChatService 唤醒时注入；为空时走 whisper.cpp。</summary>
-    public static IAudioRecognizerProvider? Recognizer;
+    public static IAuditoryModel? Recognizer;
 
     const int CacheLimit = 200;
 
@@ -202,7 +202,7 @@ public static class VoiceToText
     /// </summary>
     static async Task<string?> RunSenseVoiceAsync(string wavPath, CancellationToken ct)
     {
-        IAudioRecognizerProvider? provider = Recognizer;
+        IAuditoryModel? provider = Recognizer;
         if (provider == null) return null;
 
         float[]? samples = await Task.Run(() => ReadWavPcm16k(wavPath), ct).ConfigureAwait(false);
@@ -210,9 +210,9 @@ public static class VoiceToText
         if (samples.Length < 1600) return "";
 
         var sb = new StringBuilder();
+        IAudioRecognizer rec = provider.CreateAudioRecognizer();
         try
         {
-            using IAudioRecognizer rec = provider.CreateAudioRecognizer();
             rec.Recognized += t =>
             {
                 string line = (t ?? "").Trim();
@@ -251,6 +251,10 @@ public static class VoiceToText
         catch
         {
             return null;
+        }
+        finally
+        {
+            provider.DestroyAudioRecognizer(rec); // 新 API：不再 IDisposable，由 model 销毁
         }
 
         return sb.ToString().Trim();
